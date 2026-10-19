@@ -13,7 +13,6 @@ cask "redtick" do
   end
 
   auto_updates false
-  depends_on macos: :catalina
   depends_on arch: :arm64
 
   app "Redtick.app"
