@@ -25,7 +25,7 @@ jobs:
         include:
           - os: ubuntu-22.04
             target: linux
-          - os: macos-14
+          - os: macos-26
             target: macos
           - os: windows-latest
             target: windows
