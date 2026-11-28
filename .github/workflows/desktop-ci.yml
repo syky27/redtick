@@ -65,7 +65,7 @@ jobs:
         include:
           - os: ubuntu-22.04   # older glibc => the artifact runs on more distros
             target: linux
-          - os: macos-14       # Apple Silicon
+          - os: macos-26       # Apple Silicon (macos-14 is retired)
             target: macos
           - os: windows-latest
             target: windows
