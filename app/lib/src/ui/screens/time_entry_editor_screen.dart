@@ -63,6 +63,30 @@ class _EntryEditorDialogState extends ConsumerState<_EntryEditorDialog> {
     return e.difference(s);
   }
 
+  /// Start/End edited → show the duration they now make.
+  void _timesChanged() =>
+      setState(() => _dur.text = _durationHHMM(_duration.inSeconds));
+
+  /// Duration edited → move End (Start stays). Left alone while the text isn't
+  /// a usable duration yet; Save rejects that.
+  void _durationChanged() {
+    final start = _parseTime(_start.text, _date);
+    final hours = _validDuration;
+    if (start != null && hours != null) {
+      final end = start.add(Duration(seconds: (hours * 3600).round()));
+      String two(int n) => n.toString().padLeft(2, '0');
+      _end.text = '${two(end.hour)}:${two(end.minute)}';
+    }
+    setState(() {});
+  }
+
+  /// The typed duration in hours, if Start/End (HH:mm, at most 24h apart) can
+  /// express it.
+  double? get _validDuration {
+    final h = _parseDurationHours(_dur.text);
+    return h == null || h <= 0 || h > 24 ? null : h;
+  }
+
   Future<void> _pickIssue() async {
     final issue = await showIssuePicker(context);
     if (issue == null) return;
@@ -119,10 +143,15 @@ class _EntryEditorDialogState extends ConsumerState<_EntryEditorDialog> {
       setState(() => _timeError = true);
       return;
     }
+    if (_validDuration == null) {
+      setState(() => _durError = true);
+      return;
+    }
     if (!end.isAfter(start)) end = end.add(const Duration(days: 1)); // overnight
     setState(() {
       _saving = true;
       _timeError = false;
+      _durError = false;
     });
     final ok = await ref.read(coreServiceProvider).updateEntry(
           guid: widget.entry.guid,
@@ -236,7 +265,7 @@ class _EntryEditorDialogState extends ConsumerState<_EntryEditorDialog> {
                           _label('Start'),
                           TextField(
                               controller: _start,
-                              onChanged: (_) => setState(() {}),
+                              onChanged: (_) => _timesChanged(),
                               decoration:
                                   const InputDecoration(hintText: 'HH:mm')),
                         ],
@@ -250,7 +279,7 @@ class _EntryEditorDialogState extends ConsumerState<_EntryEditorDialog> {
                           _label('End'),
                           TextField(
                               controller: _end,
-                              onChanged: (_) => setState(() {}),
+                              onChanged: (_) => _timesChanged(),
                               decoration:
                                   const InputDecoration(hintText: 'HH:mm')),
                         ],
@@ -273,16 +302,31 @@ class _EntryEditorDialogState extends ConsumerState<_EntryEditorDialog> {
                 const SizedBox(height: 18),
                 Row(
                   children: [
-                    Text('Duration → Redmine hours',
-                        style: TextStyle(color: cs.onSurfaceVariant)),
-                    const Spacer(),
-                    Text(_fmt(_duration),
+                    Expanded(
+                      child: Text('Duration → Redmine hours',
+                          style: TextStyle(color: cs.onSurfaceVariant)),
+                    ),
+                    SizedBox(
+                      width: 110,
+                      child: TextField(
+                        key: const Key('editor-duration'),
+                        controller: _dur,
+                        onChanged: (_) => _durationChanged(),
+                        textAlign: TextAlign.right,
+                        decoration: const InputDecoration(hintText: 'H:MM'),
                         style: RedtickTheme.mono(
                             fontSize: 20,
                             fontWeight: FontWeight.w700,
-                            color: cs.onSurface)),
+                            color: cs.onSurface),
+                      ),
+                    ),
                   ],
                 ),
+                if (_durError) ...[
+                  const SizedBox(height: 8),
+                  Text('Enter a duration up to 24h (e.g. 1:30 or 1.5).',
+                      style: TextStyle(color: cs.error, fontSize: 12)),
+                ],
               ] else ...[
                 Row(
                   children: [
@@ -451,14 +495,7 @@ class _EntryEditorDialogState extends ConsumerState<_EntryEditorDialog> {
     return DateTime(date.year, date.month, date.day, h, min);
   }
 
-  static String _fmt(Duration d) {
-    final h = d.inHours;
-    final m = d.inMinutes % 60;
-    final s = d.inSeconds % 60;
-    return '$h:${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
-  }
-
-  /// "H:MM" for the simple-mode duration field (empty for a zero duration).
+  /// "H:MM" for the duration field (empty for a zero duration).
   static String _durationHHMM(int seconds) {
     if (seconds <= 0) return '';
     final h = seconds ~/ 3600;

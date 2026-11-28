@@ -5,11 +5,14 @@ library;
 //  - RedmineApiClient.timeEntry(id): returns the entry, or null on 404 (deleted)
 //  - the reconcile a poll triggers: a remote stop → refresh() clears the timer
 
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:redtick/src/data/offline_queue.dart';
 import 'package:redtick/src/data/redmine_api_client.dart';
 import 'package:redtick/src/data/redmine_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -86,6 +89,12 @@ MockClient _backend(List<Map<String, dynamic>> Function() entries) {
     return http.Response('not found', 404);
   });
 }
+
+/// Pass [req] on to [backend] (a handler's request is already finalized, so it
+/// can't be re-sent as is).
+Future<http.Response> _forward(MockClient backend, http.Request req) => backend
+    .send(http.Request(req.method, req.url))
+    .then(http.Response.fromStream);
 
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
@@ -249,5 +258,108 @@ void main() {
     await svc.refresh();
     await svc.refresh();
     expect(svc.currentTimer, isNotNull);
+  });
+
+  // --- sync health: the user must be told when syncing is broken ---
+
+  Future<RedmineService> loggedIn(http.Client client,
+      {OfflineQueue? queue}) async {
+    final svc = await RedmineService.create(httpClient: client, queue: queue);
+    addTearDown(svc.dispose);
+    final synced = svc.syncEvents.first;
+    svc.setBaseUrl('https://x');
+    svc.login('', 'key');
+    await synced.timeout(const Duration(seconds: 5));
+    await Future<void>.delayed(const Duration(milliseconds: 50)); // settle
+    return svc;
+  }
+
+  test('failing polls turn sync stale; a successful pull clears it', () async {
+    var offline = false;
+    final backend = _backend(() => []);
+    final client = MockClient((req) async {
+      if (offline) throw const SocketException('offline');
+      return _forward(backend, req);
+    });
+    final svc = await loggedIn(client);
+    expect(svc.currentSyncHealth.ok, isTrue);
+
+    offline = true;
+    for (var i = 0; i < 9; i++) {
+      await svc.debugPollTick();
+    }
+    expect(svc.currentSyncHealth.stale, isFalse); // a blip is not an alarm
+    await svc.debugPollTick();
+    expect(svc.currentSyncHealth.stale, isTrue);
+    expect(svc.currentSyncHealth.staleSince, svc.lastSyncedAt);
+
+    offline = false;
+    await svc.debugPollTick();
+    expect(svc.currentSyncHealth.ok, isTrue);
+  });
+
+  test('a refresh stuck in flight is reported stale, not hidden', () async {
+    Completer<void>? gate;
+    final backend = _backend(() => []);
+    final client = MockClient((req) async {
+      if (gate != null && req.url.path.endsWith('/projects.json')) {
+        await gate.future;
+      }
+      return _forward(backend, req);
+    });
+    final svc = await loggedIn(client);
+
+    gate = Completer<void>();
+    final stuck = svc.refresh(silent: true); // never returns while gated
+    for (var i = 0; i < 10; i++) {
+      await svc.debugPollTick(); // these used to bail out silently
+    }
+    expect(svc.currentSyncHealth.stale, isTrue);
+
+    gate.complete();
+    await stuck;
+    expect(svc.currentSyncHealth.ok, isTrue);
+  });
+
+  test('polling a confirmed running timer counts as synced', () async {
+    final backend = _backend(() =>
+        [_entry(id: 1500, start: '2026-06-25T08:00:00Z', stop: '', guid: 'a')]);
+    final svc = await loggedIn(backend);
+    expect(svc.currentTimer?.isRunning, isTrue);
+
+    for (var i = 0; i < 12; i++) {
+      await svc.debugPollTick();
+    }
+    expect(svc.currentSyncHealth.stale, isFalse);
+  });
+
+  test('writes queued before a restart are shown as pending, then replayed',
+      () async {
+    final tmp = Directory.systemTemp.createTempSync('redtick_sync');
+    addTearDown(() => tmp.deleteSync(recursive: true));
+    final file = File('${tmp.path}/pending.json');
+    await OfflineQueue(() async => file).enqueue({'kind': 'delete', 'id': 6});
+
+    var writesFail = true;
+    final deleted = <String>[];
+    final backend = _backend(() => []);
+    final client = MockClient((req) async {
+      if (req.method == 'DELETE') {
+        if (writesFail) throw const SocketException('offline');
+        deleted.add(req.url.path);
+        return http.Response('', 204);
+      }
+      return _forward(backend, req);
+    });
+
+    // "Restart": a fresh queue over the same file.
+    final svc = await loggedIn(client, queue: OfflineQueue(() async => file));
+    expect(svc.currentSyncHealth.pendingWrites, 1);
+    expect(svc.currentSyncHealth.ok, isFalse);
+
+    writesFail = false;
+    await svc.refresh();
+    expect(deleted, ['/time_entries/6.json']);
+    expect(svc.currentSyncHealth.ok, isTrue);
   });
 }

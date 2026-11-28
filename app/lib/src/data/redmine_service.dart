@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/time_entry.dart';
+import '../util/midnight_split.dart';
 import '../util/project_color.dart';
 import 'http_log.dart';
 import 'network_activity.dart';
@@ -189,6 +191,12 @@ class RedmineService {
   DateTime? _lastSyncedAt;
   bool _disposed = false;
 
+  // Poll ticks since the server last answered. Counted in ticks, not
+  // wall-clock, so a laptop waking from sleep doesn't raise a false alarm.
+  int _missedPolls = 0;
+  static const int _stalePolls = 10; // × 30s poll = 5 min awake without sync
+  SyncHealth _health = const SyncHealth();
+
   /// Add to a stream only while alive — pending async (login/refresh/ticker) can
   /// outlive a [dispose] (e.g. between tests); never add to a closed controller.
   void _emit<T>(StreamController<T> c, T value) {
@@ -209,6 +217,7 @@ class RedmineService {
   final _pomodoro = StreamController<Notice>.broadcast();
   final _idle = StreamController<IdleNotice>.broadcast();
   final _syncEvents = StreamController<DateTime>.broadcast();
+  final _syncHealth = StreamController<SyncHealth>.broadcast();
   // Custom-field config (toggle + the three ids); drives Settings + the
   // simple-mode UI gating (calendar/timestamps). [_cfAutoDisabled] is a one-shot
   // signal carrying the alert message when a write rejection turns sending off.
@@ -247,6 +256,29 @@ class RedmineService {
 
   /// When the account set was last successfully pulled (null until first sync).
   DateTime? get lastSyncedAt => _lastSyncedAt;
+
+  /// Sync trouble the user must be told about (stale pulls / unsent writes).
+  /// Emits on change only.
+  Stream<SyncHealth> get syncHealth => _syncHealth.stream;
+  SyncHealth get currentSyncHealth => _health;
+
+  void _checkHealth() {
+    final h = SyncHealth(
+      staleSince: _api != null && _missedPolls >= _stalePolls
+          ? _lastSyncedAt
+          : null,
+      stale: _api != null && _missedPolls >= _stalePolls,
+      pendingWrites: _queue.length,
+    );
+    if (h == _health) return;
+    _health = h;
+    _emit(_syncHealth, h);
+  }
+
+  Future<void> _enqueue(Map<String, dynamic> op) async {
+    await _queue.enqueue(op);
+    _checkHealth();
+  }
 
   /// Replayed for late subscribers (the UI subscribes after startup events).
   LoginEvent? get currentLogin => _lastLogin;
@@ -539,6 +571,8 @@ class RedmineService {
         client: _httpClient,
         logger: _logger,
         tracker: _tracker);
+    await _queue.load(); // persisted offline writes from before a restart
+    _checkHealth();
     try {
       final user = await _api!.currentUser();
       _userId = (user['id'] as num).toInt();
@@ -569,6 +603,8 @@ class RedmineService {
     _api?.dispose();
     _api = null;
     _apiKey = '';
+    _missedPolls = 0;
+    _checkHealth();
     _userId = 0;
     _projects.clear();
     _issues.clear();
@@ -638,8 +674,10 @@ class RedmineService {
   }
 
   void _markSynced() {
-    _lastSyncedAt = DateTime.now();
+    _lastSyncedAt = _now();
+    _missedPolls = 0;
     _emit(_syncEvents, _lastSyncedAt!);
+    _checkHealth();
   }
 
   /// Periodic cross-device reconcile. While a confirmed timer runs, cheaply
@@ -647,13 +685,26 @@ class RedmineService {
   /// it was stopped/deleted elsewhere; when idle, a full pull catches a timer
   /// started on another device. Always silent (no toast on transient errors).
   Future<void> _pollTick() async {
-    if (_disposed || _refreshing) return;
+    if (_disposed) return;
     final api = _api;
     if (api == null) return;
-    final t = _tracker;
-    if (t != null) return t.runBackground(() => _pollTickImpl(api));
-    return _pollTickImpl(api);
+    _missedPolls++; // reset by _markSynced when the server answers
+    try {
+      if (_refreshing) return;
+      final t = _tracker;
+      if (t != null) {
+        await t.runBackground(() => _pollTickImpl(api));
+      } else {
+        await _pollTickImpl(api);
+      }
+    } finally {
+      _checkHealth();
+    }
   }
+
+  /// Run one poll tick now (tests drive the 30s poll by hand).
+  @visibleForTesting
+  Future<void> debugPollTick() => _pollTick();
 
   Future<void> _pollTickImpl(RedmineApiClient api) async {
     // Cheap single-entry GET only for the common single-confirmed-timer case;
@@ -667,6 +718,7 @@ class RedmineService {
         if (mapped != null && mapped.running) {
           r.missStreak = 0; // confirmed open → reset
           _emit(_onlineState, 0); // reachable; keep ticking locally
+          _markSynced();
         } else {
           // A single not-running read may be a transient lag/read-miss. Only do
           // the authoritative full reconcile (which drops it) once past the
@@ -678,6 +730,7 @@ class RedmineService {
             await refresh(silent: true);
           } else {
             _emit(_onlineState, 0); // tolerate the miss; keep ticking
+            _markSynced();
           }
         }
       } on RedmineException catch (e) {
@@ -702,7 +755,14 @@ class RedmineService {
   /// Replay queued offline writes, then re-pull once if anything synced.
   Future<void> _flushQueue(RedmineApiClient api) async {
     if (_queue.length == 0) return;
-    final n = await _queue.replay(api);
+    final n = await _queue.replay(api, onDropped: (op, e) {
+      _emit(_errors, CoreError(
+          message: 'A change saved while offline was rejected by Redmine and '
+              'discarded (${op['kind']}'
+              '${op['id'] == null ? '' : ' #${op['id']}'}): ${e.message}',
+          userError: true));
+    });
+    _checkHealth();
     if (n > 0) {
       try {
         _rebuild(await api.recentTimeEntries());
@@ -1267,7 +1327,7 @@ class RedmineService {
       return true;
     } on RedmineException catch (e) {
       if (e.kind == RedmineErrorKind.network) {
-        await _queue.enqueue({
+        await _enqueue({
           'kind': 'update',
           'id': entryId,
           'spentOn': newStart.millisecondsSinceEpoch,
@@ -1377,6 +1437,20 @@ class RedmineService {
   }) async {
     final api = _api;
     if (api == null) return;
+    // Crossing local midnight → one entry per day (Redmine hours are per day).
+    final days = splitAtMidnight(start, end);
+    if (days.length > 1) {
+      for (final d in days) {
+        await _createCompletedEntry(
+            issueId: issueId,
+            projectId: projectId,
+            description: description,
+            start: d.start,
+            end: d.end,
+            activityId: activityId);
+      }
+      return;
+    }
     var hours = end.difference(start).inSeconds / 3600.0;
     if (hours < 0) hours = 0;
     final guid = _uuid();
@@ -1419,7 +1493,7 @@ class RedmineService {
       if (_pendingCreates.remove(guid) != null) _composeAndEmit();
     } on RedmineException catch (e) {
       if (e.kind == RedmineErrorKind.network) {
-        await _queue.enqueue({
+        await _enqueue({
           'kind': 'create',
           'issueId': issueId,
           'projectId': projectId,
@@ -1585,6 +1659,11 @@ class RedmineService {
     // [at] lets the idle prompt trim the idle tail; clamp to not precede start.
     var stop = at ?? DateTime.now();
     if (stop.isBefore(r.start)) stop = r.start;
+    // Ran past local midnight: this row keeps the first day only; the later
+    // days are posted as their own entries below.
+    final realStop = stop;
+    stop = splitAtMidnight(r.start, stop).first.end;
+    var saved = false; // written or queued → safe to add the later days
     var hours = stop.difference(r.start).inSeconds / 3600.0;
     if (hours < 0) hours = 0; // clock skew / cross-device start ahead of now
     // If the start POST is still in flight, wait for its id and PUT the stop
@@ -1624,10 +1703,12 @@ class RedmineService {
             ));
         await _maybeVerifyCustomFields(newId);
       }
+      saved = true;
       await refresh();
     } on RedmineException catch (e) {
       if (e.kind == RedmineErrorKind.network) {
-        await _queue.enqueue(entryId != null
+        saved = true;
+        await _enqueue(entryId != null
             ? {
                 'kind': 'update',
                 'id': entryId,
@@ -1659,6 +1740,15 @@ class RedmineService {
       } else {
         _reportError(e);
       }
+    }
+    if (saved && realStop.isAfter(stop)) {
+      await _createCompletedEntry(
+          issueId: re.issueId,
+          projectId: re.projectId,
+          description: re.description,
+          start: stop,
+          end: realStop,
+          activityId: re.activityId);
     }
   }
 
@@ -1712,7 +1802,7 @@ class RedmineService {
       await refresh();
     } on RedmineException catch (e) {
       if (e.kind == RedmineErrorKind.network) {
-        await _queue.enqueue({'kind': 'delete', 'id': id});
+        await _enqueue({'kind': 'delete', 'id': id});
         _emit(_onlineState, 1);
       } else {
         _reportError(e);
@@ -1734,7 +1824,21 @@ class RedmineService {
     final e = _entriesByGuid[guid];
     if (api == null || e == null) return false;
     final newStart = start ?? e.start;
-    final newEnd = end ?? e.stop ?? newStart.add(const Duration(minutes: 1));
+    final fullEnd = end ?? e.stop ?? newStart.add(const Duration(minutes: 1));
+    // Past local midnight → this row keeps the first day; [addLaterDays] posts
+    // the rest as their own entries.
+    final newEnd = splitAtMidnight(newStart, fullEnd).first.end;
+    Future<void> addLaterDays() async {
+      if (!fullEnd.isAfter(newEnd)) return;
+      await _createCompletedEntry(
+          issueId: issueId ?? e.tid,
+          projectId: e.pid,
+          description: description ?? e.description,
+          start: newEnd,
+          end: fullEnd,
+          activityId: activityId ?? e.activityId);
+    }
+
     var hours = newEnd.difference(newStart).inSeconds / 3600.0;
     if (hours < 0) hours = 0;
     if (issueId != null && issueId != 0 && (issueSubject ?? '').isNotEmpty) {
@@ -1755,10 +1859,11 @@ class RedmineService {
           ));
       await _maybeVerifyCustomFields(e.id);
       await refresh();
+      await addLaterDays();
       return true;
     } on RedmineException catch (ex) {
       if (ex.kind == RedmineErrorKind.network) {
-        await _queue.enqueue({
+        await _enqueue({
           'kind': 'update',
           'id': e.id,
           'hours': hours,
@@ -1775,6 +1880,7 @@ class RedmineService {
         _emit(_errors, const CoreError(
             message: 'Offline — your edit will sync when you reconnect.',
             userError: false));
+        await addLaterDays();
         return true; // optimistically saved (queued)
       }
       _reportError(ex);
@@ -1813,7 +1919,7 @@ class RedmineService {
       return true;
     } on RedmineException catch (ex) {
       if (ex.kind == RedmineErrorKind.network) {
-        await _queue.enqueue({
+        await _enqueue({
           'kind': 'update',
           'id': e.id,
           'hours': ?hours,
@@ -1919,6 +2025,7 @@ class RedmineService {
     _runningEntries.close();
     _loginState.close();
     _errors.close();
+    _syncHealth.close();
     _onlineState.close();
     _reminders.close();
     _pomodoro.close();
@@ -2120,6 +2227,29 @@ class LoginEvent {
   const LoginEvent({required this.loggedIn, required this.userId});
   final bool loggedIn;
   final int userId;
+}
+
+/// What the user must know about syncing: pulls have been failing ([stale],
+/// last good one at [staleSince]) and/or [pendingWrites] changes are still only
+/// on this device.
+class SyncHealth {
+  const SyncHealth(
+      {this.stale = false, this.staleSince, this.pendingWrites = 0});
+  final bool stale;
+  final DateTime? staleSince;
+  final int pendingWrites;
+
+  bool get ok => !stale && pendingWrites == 0;
+
+  @override
+  bool operator ==(Object other) =>
+      other is SyncHealth &&
+      other.stale == stale &&
+      other.staleSince == staleSince &&
+      other.pendingWrites == pendingWrites;
+
+  @override
+  int get hashCode => Object.hash(stale, staleSince, pendingWrites);
 }
 
 class CoreError {

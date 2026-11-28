@@ -19,6 +19,7 @@ import 'screens/login_screen.dart';
 import 'theme.dart';
 import 'widgets/idle_prompt.dart';
 import 'widgets/reminder_banner.dart';
+import 'widgets/sync_alert_banner.dart';
 import 'widgets/reminder_watcher.dart';
 import 'widgets/release_update_banner.dart';
 
@@ -171,6 +172,14 @@ class _AuthGate extends ConsumerWidget {
       if (n != null) _notify(context, presenter, n.title, n.body);
     });
 
+    // Sync just broke (pulls failing / writes stuck on this device): also raise
+    // an OS notification — the window may be hidden while a timer runs.
+    ref.listen(syncHealthProvider, (prev, next) {
+      final h = next.asData?.value;
+      if (h == null || h.ok || !(prev?.asData?.value.ok ?? true)) return;
+      _notify(context, presenter, 'Redtick sync problem', syncAlertMessage(h)!);
+    });
+
     // Live surfaces (iOS Live Activity / Android Live Update): one timer shows
     // that entry; several show an aggregate "N timers running" summary. Keyed so
     // we only push on a meaningful change (count / which entry / earliest start)
@@ -248,6 +257,7 @@ class _AuthGate extends ConsumerWidget {
               child: _LifecycleRefresher(
                 child: Column(
                   children: [
+                    SyncAlertBanner(),
                     ReminderBanner(),
                     Expanded(
                       child: ReleaseUpdateBannerHost(child: HomeShell()),
