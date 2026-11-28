@@ -29,7 +29,9 @@ class OfflineQueue {
     return File('${dir.path}/redtick_pending.json');
   }
 
-  Future<void> _ensureLoaded() async {
+  /// Read the persisted ops (once). Call after a restart so [length] is true
+  /// before the first [enqueue]/[replay].
+  Future<void> load() async {
     if (_loaded) return;
     _loaded = true;
     try {
@@ -51,16 +53,20 @@ class OfflineQueue {
   }
 
   Future<void> enqueue(Map<String, dynamic> op) async {
-    await _ensureLoaded();
+    await load();
     _ops.add(op);
     await _save();
   }
 
   /// Replay queued ops in order. Stops at the first **network** failure (still
   /// offline — keep them for next time); drops an op that fails for a permanent
-  /// reason (e.g. the entry was deleted server-side). Returns #flushed.
-  Future<int> replay(RedmineApiClient api) async {
-    await _ensureLoaded();
+  /// reason (e.g. the entry was deleted server-side), telling [onDropped] so the
+  /// loss isn't silent. Returns #flushed.
+  Future<int> replay(
+    RedmineApiClient api, {
+    void Function(Map<String, dynamic> op, RedmineException error)? onDropped,
+  }) async {
+    await load();
     var flushed = 0;
     while (_ops.isNotEmpty) {
       try {
@@ -70,7 +76,8 @@ class OfflineQueue {
         await _save();
       } on RedmineException catch (e) {
         if (e.kind == RedmineErrorKind.network) break;
-        _ops.removeAt(0); // permanent failure → don't retry forever
+        final op = _ops.removeAt(0); // permanent failure → don't retry forever
+        onDropped?.call(op, e);
         await _save();
       }
     }

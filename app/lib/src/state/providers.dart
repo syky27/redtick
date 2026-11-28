@@ -97,6 +97,14 @@ final syncStateProvider = StreamProvider<DateTime?>((ref) async* {
   yield* core.syncEvents;
 });
 
+/// Sync trouble to show the user (stale pulls / unsent writes). Replays the
+/// current value for late subscribers.
+final syncHealthProvider = StreamProvider<SyncHealth>((ref) async* {
+  final core = ref.watch(coreServiceProvider);
+  yield core.currentSyncHealth;
+  yield* core.syncHealth;
+});
+
 /// Reminder notices (FP-54).
 final remindersProvider = StreamProvider<Notice>(
   (ref) => ref.watch(coreServiceProvider).reminders,

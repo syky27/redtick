@@ -59,6 +59,14 @@ class RedmineApiClient {
     return t == null ? op() : t.track(op);
   }
 
+  /// One whole exchange under a single deadline. The body read must be inside
+  /// it: a connection that dies mid-body never completes on its own, which once
+  /// left a refresh (and with it all syncing) stuck for days.
+  Future<http.Response> _exchange(http.BaseRequest req) => _client
+      .send(req)
+      .then(http.Response.fromStream)
+      .timeout(const Duration(seconds: 20));
+
   Future<Map<String, dynamic>> _getJson(String relativeUrl) =>
       _tracked(() => _getJsonImpl(relativeUrl));
 
@@ -76,9 +84,7 @@ class RedmineApiClient {
       final req = http.Request('GET', uri)
         ..followRedirects = false
         ..headers.addAll(reqHeaders);
-      final streamed =
-          await _client.send(req).timeout(const Duration(seconds: 20));
-      resp = await http.Response.fromStream(streamed);
+      resp = await _exchange(req);
     } on SocketException catch (e) {
       _log('GET', uri, reqHeaders, elapsed: sw.elapsed, error: e);
       throw RedmineException.network('Cannot reach ${uri.host}: ${e.message}');
@@ -86,6 +92,9 @@ class RedmineApiClient {
       _log('GET', uri, reqHeaders, elapsed: sw.elapsed, error: e);
       throw RedmineException.network('Timed out reaching ${uri.host}.');
     } on HttpException catch (e) {
+      _log('GET', uri, reqHeaders, elapsed: sw.elapsed, error: e);
+      throw RedmineException.network('Network error: ${e.message}');
+    } on http.ClientException catch (e) {
       _log('GET', uri, reqHeaders, elapsed: sw.elapsed, error: e);
       throw RedmineException.network('Network error: ${e.message}');
     } on FormatException catch (e) {
@@ -355,10 +364,9 @@ class RedmineApiClient {
       req.body = reqBody;
     }
     final sw = Stopwatch()..start();
-    final http.StreamedResponse streamed;
+    final http.Response resp;
     try {
-      streamed =
-          await _client.send(req).timeout(const Duration(seconds: 20));
+      resp = await _exchange(req);
     } on SocketException catch (e) {
       _log(method, uri, reqHeaders, reqBody: reqBody, elapsed: sw.elapsed,
           error: e);
@@ -367,8 +375,11 @@ class RedmineApiClient {
       _log(method, uri, reqHeaders, reqBody: reqBody, elapsed: sw.elapsed,
           error: e);
       throw RedmineException.network('Timed out reaching ${uri.host}.');
+    } on http.ClientException catch (e) {
+      _log(method, uri, reqHeaders, reqBody: reqBody, elapsed: sw.elapsed,
+          error: e);
+      throw RedmineException.network('Network error: ${e.message}');
     }
-    final resp = await http.Response.fromStream(streamed);
     _log(method, uri, reqHeaders, reqBody: reqBody, resp: resp,
         elapsed: sw.elapsed);
     if (resp.statusCode == 401 || resp.statusCode == 403) {

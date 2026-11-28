@@ -267,9 +267,12 @@ void main() {
       () async {
     final posts = <Map<String, dynamic>>[];
     final puts = <Map<String, dynamic>>[];
+    // Started minutes ago: a timer left running across midnights is now saved
+    // as one entry per day, which is not what this test is about.
+    final recent = DateTime.now().toUtc().subtract(const Duration(minutes: 11));
     final open = entry(
         id: 1500,
-        start: '2026-06-25T07:00:00Z',
+        start: '${recent.toIso8601String().substring(0, 19)}Z',
         stop: '',
         guid: 'run',
         comments: 'work');

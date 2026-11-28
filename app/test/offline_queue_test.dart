@@ -65,6 +65,30 @@ void main() {
     expect(calls, ['update', 'delete']);
   });
 
+  test('load() makes persisted ops visible after a restart', () async {
+    await OfflineQueue(() async => file).enqueue({'kind': 'delete', 'id': 6});
+
+    final restarted = OfflineQueue(() async => file);
+    expect(restarted.length, 0); // not read yet
+    await restarted.load();
+    expect(restarted.length, 1);
+  });
+
+  test('reports an op it drops for a permanent failure', () async {
+    final client = MockClient((req) async => http.Response('gone', 404));
+    final api =
+        RedmineApiClient(baseUrl: 'https://x', apiKey: 'k', client: client);
+    final q = OfflineQueue(() async => file);
+    await q.enqueue({'kind': 'delete', 'id': 6});
+
+    final dropped = <Object?>[];
+    final flushed =
+        await q.replay(api, onDropped: (op, e) => dropped.add(op['id']));
+    expect(flushed, 0);
+    expect(q.length, 0);
+    expect(dropped, [6]);
+  });
+
   test('stops at a network failure and keeps ops for next reconnect', () async {
     var offline = true;
     final client = MockClient((req) async {

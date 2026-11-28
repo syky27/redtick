@@ -218,10 +218,15 @@ class _InstanceChipState extends ConsumerState<_InstanceChip> {
     final online = ref.watch(onlineStateProvider).asData?.value ?? 0;
     final lastSync = ref.watch(syncStateProvider).asData?.value;
     final busy = ref.watch(networkActivityProvider).asData?.value ?? false;
-    final ok = online == 0;
+    final stale =
+        ref.watch(syncHealthProvider).asData?.value.stale ?? false;
+    final ok = online == 0 && !stale;
     final host = core.host.isEmpty ? 'redmine' : core.host;
-    final status =
-        busy ? 'Syncing…' : (ok ? 'Synced · ${_ago(lastSync)}' : 'Offline');
+    final status = busy
+        ? 'Syncing…'
+        : stale
+            ? 'Not synced · ${_ago(lastSync)}'
+            : (ok ? 'Synced · ${_ago(lastSync)}' : 'Offline');
 
     return Container(
       padding: const EdgeInsets.fromLTRB(12, 9, 9, 9),
