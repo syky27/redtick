@@ -1,6 +1,6 @@
 cask "redtick" do
-  version "1.14.0"
-  sha256 "5eb840f783a378434f4236dfa24f7e0d523a12ddd5570505054bef122b881929"
+  version "1.15.0"
+  sha256 "42f0223791283638b3444c5b45636a509c32d7d51d6e816acc0e4e61524ae9c1"
 
   url "https://github.com/syky27/redtick/releases/download/v#{version}/redtick-v#{version}.dmg"
   name "Redtick"
