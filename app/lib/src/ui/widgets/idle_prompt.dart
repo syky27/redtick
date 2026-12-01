@@ -192,8 +192,18 @@ class _IdleWatcherState extends ConsumerState<IdleWatcher> {
     // or a core call throws — otherwise _showing stuck true permanently killed
     // detection.
     try {
-      final choice = await _showIdlePrompt(
-          context, running, idleStart, idle.round() ~/ 60);
+      // Every timer already running when the idle began: the chosen action
+      // applies to exactly these (not to ones started/adopted later).
+      final idleStartSec = idleStart.millisecondsSinceEpoch ~/ 1000;
+      final shown = ref
+          .read(coreServiceProvider)
+          .currentRunningEntries
+          .where((e) => e.isRunning && e.started < idleStartSec)
+          .toList();
+      if (shown.isEmpty) shown.add(running);
+      final guids = {for (final e in shown) e.guid};
+      final choice =
+          await _showIdlePrompt(context, shown, idleStart, idle.round() ~/ 60);
       idleLog('check prompt closed: choice=$choice');
       if (mounted && choice != null) {
         final core = ref.read(coreServiceProvider);
@@ -201,9 +211,9 @@ class _IdleWatcherState extends ConsumerState<IdleWatcher> {
           case IdleChoice.keep:
             break;
           case IdleChoice.discardStop:
-            core.stopRunningAt(idleStart);
+            core.stopRunningAt(idleStart, guids: guids);
           case IdleChoice.discardContinue:
-            core.discardIdleAndContinue(idleStart);
+            core.discardIdleAndContinue(idleStart, guids: guids);
           case IdleChoice.addAsNew:
             final issue = await showIssuePicker(context);
             if (issue != null) {
@@ -213,6 +223,7 @@ class _IdleWatcherState extends ConsumerState<IdleWatcher> {
                 projectId: issue.projectId,
                 subject: issue.subject,
                 projectName: issue.projectName,
+                guids: guids,
               );
             }
         }
@@ -240,10 +251,11 @@ class _IdleWatcherState extends ConsumerState<IdleWatcher> {
 
 Future<IdleChoice?> _showIdlePrompt(
   BuildContext context,
-  TimeEntry running,
+  List<TimeEntry> running,
   DateTime idleStart,
   int idleMinutes,
 ) {
+  final n = running.length;
   String hhmm(DateTime d) =>
       '${d.hour.toString().padLeft(2, '0')}:${d.minute.toString().padLeft(2, '0')}';
 
@@ -276,55 +288,75 @@ Future<IdleChoice?> _showIdlePrompt(
                       color: Theme.of(ctx).colorScheme.onSurfaceVariant,
                       fontSize: 13)),
               const SizedBox(height: 14),
-              Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: Theme.of(ctx).extension<RedtickTokens>()!.accentSoft,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border(
-                      left: BorderSide(
-                          color: Theme.of(ctx).colorScheme.primary, width: 3)),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      running.description.isNotEmpty
-                          ? running.description
-                          : 'Running',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontWeight: FontWeight.w600),
-                    ),
-                    const SizedBox(height: 4),
-                    IssueChip(entry: running),
-                  ],
+              // Scrolls when many timers run, keeping the actions on screen.
+              Flexible(
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      for (final entry in running)
+                        Container(
+                          margin: const EdgeInsets.only(bottom: 6),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: Theme.of(ctx).extension<RedtickTokens>()!.accentSoft,
+                            borderRadius: BorderRadius.circular(10),
+                            border: Border(
+                                left: BorderSide(
+                                    color: Theme.of(ctx).colorScheme.primary, width: 3)),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                entry.description.isNotEmpty
+                                    ? entry.description
+                                    : 'Running',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontWeight: FontWeight.w600),
+                              ),
+                              const SizedBox(height: 4),
+                              IssueChip(entry: entry),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 10),
               _Action(
                 icon: Icons.check_circle_outline,
                 title: 'Keep idle time',
-                subtitle: 'The idle minutes count toward this entry.',
+                subtitle: n > 1
+                    ? 'The idle minutes count toward all $n timers.'
+                    : 'The idle minutes count toward this entry.',
                 primary: true,
                 onTap: () => Navigator.of(ctx).pop(IdleChoice.keep),
               ),
               _Action(
                 icon: Icons.content_cut,
                 title: 'Discard idle & stop',
-                subtitle: 'Trim back to ${hhmm(idleStart)} and stop.',
+                subtitle: n > 1
+                    ? 'Trim all $n timers back to ${hhmm(idleStart)} and stop them.'
+                    : 'Trim back to ${hhmm(idleStart)} and stop.',
                 onTap: () => Navigator.of(ctx).pop(IdleChoice.discardStop),
               ),
               _Action(
                 icon: Icons.play_circle_outline,
                 title: 'Discard idle & continue',
-                subtitle: 'Trim to ${hhmm(idleStart)}, then start fresh now.',
+                subtitle: n > 1
+                    ? 'Trim all $n timers to ${hhmm(idleStart)}, then restart them now.'
+                    : 'Trim to ${hhmm(idleStart)}, then start fresh now.',
                 onTap: () => Navigator.of(ctx).pop(IdleChoice.discardContinue),
               ),
               _Action(
                 icon: Icons.note_add_outlined,
                 title: 'Add idle as a new entry',
-                subtitle: 'Log the idle on another Redmine issue you pick.',
+                subtitle: n > 1
+                    ? 'Stop all $n timers at ${hhmm(idleStart)}; log the idle on an issue you pick.'
+                    : 'Log the idle on another Redmine issue you pick.',
                 onTap: () => Navigator.of(ctx).pop(IdleChoice.addAsNew),
               ),
             ],

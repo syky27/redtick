@@ -217,4 +217,93 @@ void main() {
     expect(list, hasLength(1));
     expect(list.single.description, 'B');
   });
+  // Idle prompt actions apply to every running timer, not just the newest.
+  // Poll until [cond] holds (no fixed sleeps → not flaky on slow CI).
+  Future<void> until(bool Function() cond) async {
+    final end = DateTime.now().add(const Duration(seconds: 5));
+    while (!cond()) {
+      if (DateTime.now().isAfter(end)) fail('condition not met in 5s');
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+  }
+
+  Future<RedmineService> twoRunning(
+      {List<Map<String, dynamic>>? posts,
+      List<Map<String, dynamic>>? puts}) async {
+    final svc = await RedmineService.create(
+        httpClient: statefulBackend([], posts: posts, puts: puts));
+    addTearDown(svc.dispose);
+    final loggedIn = svc.loginState.firstWhere((e) => e.loggedIn);
+    svc.setBaseUrl('https://x');
+    svc.login('', 'key');
+    await loggedIn.timeout(const Duration(seconds: 5));
+    svc.startEntryForIssue(
+        issueId: 23409, projectId: 75, description: 'A', stopOthers: false);
+    // >2s apart, so a whole-second idle start can fall strictly between them.
+    await Future<void>.delayed(const Duration(milliseconds: 2100));
+    svc.startEntryForIssue(
+        issueId: 23409, projectId: 75, description: 'B', stopOthers: false);
+    await until(() =>
+        svc.currentRunningEntries.where((e) => e.isRunning).length == 2 &&
+        (posts == null || posts.length == 2));
+    return svc;
+  }
+
+  List<String> runningNames(RedmineService svc) => svc.currentRunningEntries
+      .where((e) => e.isRunning)
+      .map((e) => e.description)
+      .toList();
+
+  test('idle "discard & stop" stops every running timer', () async {
+    final puts = <Map<String, dynamic>>[];
+    final svc = await twoRunning(puts: puts);
+    svc.stopRunningAt(DateTime.now().add(const Duration(seconds: 1)));
+    await until(() => puts.length == 2);
+    expect(runningNames(svc), isEmpty);
+  });
+
+  test('idle "discard & continue" restarts every running timer', () async {
+    final posts = <Map<String, dynamic>>[];
+    final puts = <Map<String, dynamic>>[];
+    final svc = await twoRunning(posts: posts, puts: puts);
+    svc.discardIdleAndContinue(DateTime.now().add(const Duration(seconds: 1)));
+    await until(() => puts.length == 2 && posts.length == 4);
+    await until(() => runningNames(svc).length == 2);
+    expect(runningNames(svc), ['A', 'B']);
+  });
+
+  test('idle "add as new" stops every timer and logs the idle once',
+      () async {
+    final posts = <Map<String, dynamic>>[];
+    final puts = <Map<String, dynamic>>[];
+    final svc = await twoRunning(posts: posts, puts: puts);
+    svc.logIdleAsNewEntry(DateTime.now().add(const Duration(seconds: 1)),
+        issueId: 23409, projectId: 75, subject: 'Meeting');
+    await until(() => puts.length == 2 && posts.length == 3);
+    expect(runningNames(svc), isEmpty);
+  });
+
+  test('idle leaves a timer started during the idle period running',
+      () async {
+    final puts = <Map<String, dynamic>>[];
+    final svc = await twoRunning(puts: puts);
+    final b = svc.currentRunningEntries.last; // started after A
+    // Idle began between A's and B's start → B is real work, untouched.
+    // `started` is floored to seconds: B.start ≥ started*1000 > idle start, and
+    // A.start ≤ B.start − 2.1s < idle start.
+    svc.stopRunningAt(
+        DateTime.fromMillisecondsSinceEpoch(b.started * 1000 - 1000));
+    await until(() => puts.length == 1);
+    expect(runningNames(svc), ['B']);
+  });
+
+  test('idle acts only on the timers the prompt showed', () async {
+    final puts = <Map<String, dynamic>>[];
+    final svc = await twoRunning(puts: puts);
+    final a = svc.currentRunningEntries.first;
+    svc.stopRunningAt(DateTime.now().add(const Duration(seconds: 1)),
+        guids: {a.guid});
+    await until(() => puts.length == 1);
+    expect(runningNames(svc), ['B']);
+  });
 }
