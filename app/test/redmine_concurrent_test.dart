@@ -217,4 +217,64 @@ void main() {
     expect(list, hasLength(1));
     expect(list.single.description, 'B');
   });
+  // Idle prompt actions apply to every running timer, not just the newest.
+  Future<RedmineService> twoRunning(List<Map<String, dynamic>> store,
+      {List<Map<String, dynamic>>? posts,
+      List<Map<String, dynamic>>? puts}) async {
+    final svc = await RedmineService.create(
+        httpClient: statefulBackend(store, posts: posts, puts: puts));
+    addTearDown(svc.dispose);
+    final loggedIn = svc.loginState.firstWhere((e) => e.loggedIn);
+    svc.setBaseUrl('https://x');
+    svc.login('', 'key');
+    await loggedIn.timeout(const Duration(seconds: 5));
+    final two = svc.runningEntries
+        .firstWhere((l) => l.where((e) => e.isRunning).length == 2);
+    svc.startEntryForIssue(
+        issueId: 23409, projectId: 75, description: 'A', stopOthers: false);
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    svc.startEntryForIssue(
+        issueId: 23409, projectId: 75, description: 'B', stopOthers: false);
+    await two.timeout(const Duration(seconds: 5));
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    return svc;
+  }
+
+  test('idle "discard & stop" stops every running timer', () async {
+    final puts = <Map<String, dynamic>>[];
+    final svc = await twoRunning([], puts: puts);
+    svc.stopRunningAt(DateTime.now());
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(svc.currentRunningEntries.where((e) => e.isRunning), isEmpty);
+    expect(puts, hasLength(2), reason: 'both open entries get a stop PUT');
+  });
+
+  test('idle "discard & continue" restarts every running timer', () async {
+    final posts = <Map<String, dynamic>>[];
+    final puts = <Map<String, dynamic>>[];
+    final svc = await twoRunning([], posts: posts, puts: puts);
+    svc.discardIdleAndContinue(DateTime.now());
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(puts, hasLength(2), reason: 'both trimmed');
+    expect(posts, hasLength(4), reason: '2 starts + 2 restarts');
+    final running =
+        svc.currentRunningEntries.where((e) => e.isRunning).toList();
+    expect(running.map((e) => e.description), ['A', 'B']);
+  });
+
+  test('idle "add as new" stops every timer and logs the idle once',
+      () async {
+    final posts = <Map<String, dynamic>>[];
+    final puts = <Map<String, dynamic>>[];
+    final svc = await twoRunning([], posts: posts, puts: puts);
+    svc.logIdleAsNewEntry(
+        DateTime.now().subtract(const Duration(minutes: 5)),
+        issueId: 23409,
+        projectId: 75,
+        subject: 'Meeting');
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    expect(puts, hasLength(2), reason: 'both running timers stopped');
+    expect(posts, hasLength(3), reason: '2 starts + 1 idle entry');
+    expect(svc.currentRunningEntries.where((e) => e.isRunning), isEmpty);
+  });
 }

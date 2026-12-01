@@ -207,8 +207,8 @@ class RedmineService {
   final _timeEntries = StreamController<List<TimeEntry>>.broadcast();
   final _showLoadMore = StreamController<bool>.broadcast();
   final _timerState = StreamController<TimeEntry?>.broadcast();
-  // All running entries (≥0). `_timerState` carries just the primary so the
-  // single-timer surfaces (idle / reminder) stay unchanged.
+  // All running entries (≥0). `_timerState` carries just the primary for the
+  // single-timer surfaces (reminder, Live Activity).
   final _runningEntries = StreamController<List<TimeEntry>>.broadcast();
   final _loginState = StreamController<LoginEvent>.broadcast();
   final _errors = StreamController<CoreError>.broadcast();
@@ -287,8 +287,8 @@ class RedmineService {
   List<TimeEntry> get currentRunningEntries => _lastRunningList;
 
   /// The "primary" running entry = the most recently started one (or null). The
-  /// single-timer surfaces (idle prompt, "not tracking" reminder, Live Activity
-  /// when only one runs) act on this.
+  /// single-timer surfaces ("not tracking" reminder, Live Activity when only one
+  /// runs) act on this. The idle prompt acts on every running entry.
   _RunningEntry? get _primaryRunning {
     if (_running.isEmpty) return null;
     var p = _running.first;
@@ -1357,10 +1357,12 @@ class RedmineService {
     }());
   }
 
-  /// Stop the running entry at [stopTime] (idle prompt → discard the idle tail).
-  void stopRunningAt(DateTime stopTime) => unawaited(_stopRunning(at: stopTime));
+  /// Stop every running entry at [stopTime] (idle prompt → discard the idle
+  /// tail). Idle applies to the user, so all concurrent timers are trimmed.
+  void stopRunningAt(DateTime stopTime) =>
+      unawaited(_stopAllRunning(at: stopTime));
 
-  /// Idle prompt → "Add idle as a new entry": trim the current running entry to
+  /// Idle prompt → "Add idle as a new entry": trim every running entry to
   /// [idleStart], then log the idle period (idleStart → now) as a NEW completed
   /// entry against the picked issue (e.g. attribute an interruption to a meeting).
   void logIdleAsNewEntry(
@@ -1381,7 +1383,7 @@ class RedmineService {
           _Project(projectId, projectName, _colorFor(projectId));
     }
     unawaited(() async {
-      await _stopRunning(at: idleStart); // trim idle off the current entry
+      await _stopAllRunning(at: idleStart); // trim idle off every timer
       await _createCompletedEntry(
         issueId: issueId,
         projectId: projectId,
@@ -1518,27 +1520,24 @@ class RedmineService {
     }
   }
 
-  /// Trim the idle tail (stop at [idleStart]) and immediately resume the same
-  /// issue with a fresh entry (idle prompt → "Discard & continue").
+  /// Trim the idle tail (stop at [idleStart]) off every running entry and
+  /// immediately resume each issue with a fresh entry (idle prompt → "Discard &
+  /// continue").
   void discardIdleAndContinue(DateTime idleStart) {
-    final r = _primaryRunning;
-    if (r == null) return;
-    final guid = r.guid;
-    final issueId = r.issueId;
-    final projectId = r.projectId;
-    final activityId = r.activityId;
-    final description = r.description;
+    // Oldest first, so the restarts keep the same primary (most recent last).
+    final snapshot = [..._running]..sort((a, b) => a.start.compareTo(b.start));
+    if (snapshot.isEmpty) return;
     unawaited(() async {
-      await _stopRunning(guid: guid, at: idleStart);
-      // Only the trimmed entry is restarted — never disturb other concurrent
-      // timers (idle handling is scoped to the primary entry).
-      await _startRunning(
-        issueId: issueId,
-        projectId: projectId,
-        activityId: activityId,
-        description: description,
-        stopOthers: false,
-      );
+      await _stopAllRunning(at: idleStart);
+      for (final r in snapshot) {
+        await _startRunning(
+          issueId: r.issueId,
+          projectId: r.projectId,
+          activityId: r.activityId,
+          description: r.description,
+          stopOthers: false,
+        );
+      }
     }());
   }
 
@@ -1627,10 +1626,11 @@ class RedmineService {
   }
 
   /// Stop every running entry (snapshot first — `_stopRunning` mutates the list).
-  Future<void> _stopAllRunning() async {
+  /// [at] trims each to that time (idle prompt).
+  Future<void> _stopAllRunning({DateTime? at}) async {
     final guids = _running.map((e) => e.guid).toList();
     for (final g in guids) {
-      await _stopRunning(guid: g);
+      await _stopRunning(guid: g, at: at);
     }
   }
 
