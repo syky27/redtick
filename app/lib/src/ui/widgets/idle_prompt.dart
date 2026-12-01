@@ -192,14 +192,18 @@ class _IdleWatcherState extends ConsumerState<IdleWatcher> {
     // or a core call throws — otherwise _showing stuck true permanently killed
     // detection.
     try {
-      // Every running timer: the chosen action applies to all of them.
-      final all = ref
+      // Every timer already running when the idle began: the chosen action
+      // applies to exactly these (not to ones started/adopted later).
+      final idleStartSec = idleStart.millisecondsSinceEpoch ~/ 1000;
+      final shown = ref
           .read(coreServiceProvider)
           .currentRunningEntries
-          .where((e) => e.isRunning)
+          .where((e) => e.isRunning && e.started < idleStartSec)
           .toList();
-      final choice = await _showIdlePrompt(context,
-          all.isEmpty ? [running] : all, idleStart, idle.round() ~/ 60);
+      if (shown.isEmpty) shown.add(running);
+      final guids = {for (final e in shown) e.guid};
+      final choice =
+          await _showIdlePrompt(context, shown, idleStart, idle.round() ~/ 60);
       idleLog('check prompt closed: choice=$choice');
       if (mounted && choice != null) {
         final core = ref.read(coreServiceProvider);
@@ -207,9 +211,9 @@ class _IdleWatcherState extends ConsumerState<IdleWatcher> {
           case IdleChoice.keep:
             break;
           case IdleChoice.discardStop:
-            core.stopRunningAt(idleStart);
+            core.stopRunningAt(idleStart, guids: guids);
           case IdleChoice.discardContinue:
-            core.discardIdleAndContinue(idleStart);
+            core.discardIdleAndContinue(idleStart, guids: guids);
           case IdleChoice.addAsNew:
             final issue = await showIssuePicker(context);
             if (issue != null) {
@@ -219,6 +223,7 @@ class _IdleWatcherState extends ConsumerState<IdleWatcher> {
                 projectId: issue.projectId,
                 subject: issue.subject,
                 projectName: issue.projectName,
+                guids: guids,
               );
             }
         }
