@@ -9,6 +9,7 @@ import '../../data/redmine_service.dart';
 import '../../state/providers.dart';
 import '../theme.dart';
 import 'entry_bits.dart';
+import 'new_issue_dialog.dart';
 
 /// Opens the issue picker (design §3.7) and returns the chosen issue, or null.
 Future<IssueResult?> showIssuePicker(BuildContext context) {
@@ -73,7 +74,8 @@ class _IssuePickerDialogState extends ConsumerState<_IssuePickerDialog> {
     setState(() {
       _scope = scope;
       _results = res;
-      _rowKeys = List.generate(res.length, (_) => GlobalKey());
+      // +1: the "Create issue" row always sits last.
+      _rowKeys = List.generate(res.length + 1, (_) => GlobalKey());
       _selected = 0;
       _loading = false;
     });
@@ -86,8 +88,8 @@ class _IssuePickerDialogState extends ConsumerState<_IssuePickerDialog> {
   }
 
   void _move(int delta) {
-    if (_results.isEmpty) return;
-    setState(() => _selected = (_selected + delta).clamp(0, _results.length - 1));
+    if (_loading) return;
+    setState(() => _selected = (_selected + delta).clamp(0, _results.length));
     final ctx = _rowKeys[_selected].currentContext;
     if (ctx != null) {
       Scrollable.ensureVisible(ctx,
@@ -96,8 +98,19 @@ class _IssuePickerDialogState extends ConsumerState<_IssuePickerDialog> {
   }
 
   void _confirm() {
-    if (_results.isEmpty) return;
-    Navigator.of(context).pop(_results[_selected]);
+    if (_loading) return;
+    if (_selected >= _results.length) {
+      _create();
+    } else {
+      Navigator.of(context).pop(_results[_selected]);
+    }
+  }
+
+  /// Create the issue in Redmine (prefilled with the query); the picker then
+  /// returns it like a picked issue, so the caller starts the timer on it.
+  Future<void> _create() async {
+    final issue = await showNewIssueDialog(context, subject: _search.text.trim());
+    if (issue != null && mounted) Navigator.of(context).pop(issue);
   }
 
   @override
@@ -152,39 +165,52 @@ class _IssuePickerDialogState extends ConsumerState<_IssuePickerDialog> {
             Expanded(
               child: _loading
                   ? const Center(child: CircularProgressIndicator())
-                  : _results.isEmpty
-                      ? Center(
-                          child: Text('No issues',
-                              style: TextStyle(color: cs.onSurfaceVariant)))
-                      : ListView.separated(
-                          controller: _scroll,
-                          itemCount: _results.length,
-                          separatorBuilder: (_, _) =>
-                              Divider(height: 1, color: t.hairline),
-                          itemBuilder: (context, i) => _Row(
-                            key: _rowKeys[i],
-                            issue: _results[i],
-                            selected: isDesktop && i == _selected,
-                            onHover: isDesktop
-                                ? () {
-                                    if (_selected != i) {
-                                      setState(() => _selected = i);
+                  : ListView.separated(
+                      controller: _scroll,
+                      itemCount: _results.length + 1,
+                      separatorBuilder: (_, _) =>
+                          Divider(height: 1, color: t.hairline),
+                      itemBuilder: (context, i) => i == _results.length
+                          ? _CreateRow(
+                              key: _rowKeys[i],
+                              query: _search.text.trim(),
+                              noMatches: _results.isEmpty,
+                              selected: isDesktop && i == _selected,
+                              onTap: _create,
+                              onHover: isDesktop
+                                  ? () {
+                                      if (_selected != i) {
+                                        setState(() => _selected = i);
+                                      }
                                     }
-                                  }
-                                : null,
-                          ),
-                        ),
+                                  : null,
+                            )
+                          : _Row(
+                              key: _rowKeys[i],
+                              issue: _results[i],
+                              selected: isDesktop && i == _selected,
+                              onHover: isDesktop
+                                  ? () {
+                                      if (_selected != i) {
+                                        setState(() => _selected = i);
+                                      }
+                                    }
+                                  : null,
+                            ),
+                    ),
             ),
             if (isDesktop) ...[
               Divider(height: 1, color: t.hairline),
               Padding(
                 padding: const EdgeInsets.all(10),
-                child: Row(
+                // Wraps on narrow windows instead of overflowing.
+                child: Wrap(
+                  spacing: 16,
+                  runSpacing: 6,
                   children: [
                     _Hint('↵', 'Start timer'),
-                    const SizedBox(width: 16),
                     _Hint('↑↓', 'Navigate'),
-                    const Spacer(),
+                    _Hint(Platform.isMacOS ? '⌘↵' : 'Ctrl↵', 'New issue'),
                     _Hint('esc', 'Close'),
                   ],
                 ),
@@ -201,6 +227,8 @@ class _IssuePickerDialogState extends ConsumerState<_IssuePickerDialog> {
         const SingleActivator(LogicalKeyboardKey.arrowUp): () => _move(-1),
         const SingleActivator(LogicalKeyboardKey.escape): () =>
             Navigator.of(context).pop(),
+        SingleActivator(LogicalKeyboardKey.enter,
+            meta: Platform.isMacOS, control: !Platform.isMacOS): _create,
       },
       child: dialog,
     );
@@ -262,6 +290,79 @@ class _Row extends StatelessWidget {
             ),
             const SizedBox(width: 10),
             _StatusBadge(name: issue.statusName, closed: issue.closed),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The picker's last row: create the issue in Redmine, then start tracking.
+class _CreateRow extends StatelessWidget {
+  const _CreateRow({
+    super.key,
+    required this.query,
+    required this.noMatches,
+    required this.onTap,
+    this.selected = false,
+    this.onHover,
+  });
+  final String query;
+  final bool noMatches;
+  final VoidCallback onTap;
+  final bool selected;
+  final VoidCallback? onHover;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final t = Theme.of(context).extension<RedtickTokens>()!;
+    return InkWell(
+      onTap: onTap,
+      onHover: onHover == null
+          ? null
+          : (h) {
+              if (h) onHover!();
+            },
+      child: Container(
+        color: selected ? t.accentSoft : null,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+        child: Row(
+          children: [
+            Container(
+              width: 22,
+              height: 22,
+              decoration: BoxDecoration(
+                  color: cs.primary, borderRadius: BorderRadius.circular(7)),
+              child: Icon(Icons.add, size: 15, color: cs.onPrimary),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                      query.isEmpty
+                          ? 'Create new issue'
+                          : 'Create issue “$query”',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          color: cs.primary,
+                          fontWeight: FontWeight.w700,
+                          fontSize: 13.5)),
+                  const SizedBox(height: 2),
+                  Text(
+                      noMatches
+                          ? 'No matching issues — create it in Redmine, then start tracking'
+                          : 'New issue in Redmine, then start tracking',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style:
+                          TextStyle(color: cs.onSurfaceVariant, fontSize: 12)),
+                ],
+              ),
+            ),
           ],
         ),
       ),
