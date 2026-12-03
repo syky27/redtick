@@ -13,6 +13,7 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:redtick/src/data/redmine_api_client.dart' show RedmineException;
 import 'package:redtick/src/data/redmine_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -23,6 +24,7 @@ http.Client statefulBackend(
   List<Map<String, dynamic>> store, {
   List<Map<String, dynamic>>? posts,
   List<Map<String, dynamic>>? puts,
+  List<Map<String, dynamic>>? issuePosts,
 }) {
   var nextId = 3000;
   http.Response j(Object o, [int s = 200]) => http.Response(jsonEncode(o), s,
@@ -79,6 +81,15 @@ http.Client statefulBackend(
           ]
         });
       }
+      if (p.endsWith('/projects/75/versions.json')) {
+        return j({
+          'versions': [
+            {'id': 5, 'name': 'v2.4', 'status': 'open', 'due_date': '2026-12-12'},
+            {'id': 4, 'name': 'v2.3', 'status': 'closed'},
+            {'id': 6, 'name': 'Backlog', 'status': 'open'},
+          ]
+        });
+      }
       final m = RegExp(r'/time_entries/(\d+)\.json').firstMatch(p);
       if (m != null) {
         final e = byId(int.parse(m.group(1)!));
@@ -89,6 +100,18 @@ http.Client statefulBackend(
       if (p.endsWith('/time_entries.json')) {
         return j({'time_entries': store, 'total_count': store.length});
       }
+    }
+    if (req.method == 'POST' && p.endsWith('/issues.json')) {
+      final body = (jsonDecode(req.body) as Map)['issue'] as Map<String, dynamic>;
+      issuePosts?.add(body);
+      if ((body['subject'] as String).isEmpty) {
+        return j({
+          'errors': ['Subject cannot be blank']
+        }, 422);
+      }
+      return j({
+        'issue': {'id': 777}
+      }, 201);
     }
     if (req.method == 'POST' && p.endsWith('/time_entries.json')) {
       final body =
@@ -305,5 +328,64 @@ void main() {
         guids: {a.guid});
     await until(() => puts.length == 1);
     expect(runningNames(svc), ['B']);
+  });
+  test('renaming a running timer PUTs its comments and keeps it running',
+      () async {
+    final puts = <Map<String, dynamic>>[];
+    final svc = await twoRunning(puts: puts);
+    final a = svc.currentRunningEntries.first;
+    final ok = await svc.updateRunningDescription(a.guid, 'Renamed');
+    expect(ok, isTrue);
+    expect(puts, hasLength(1));
+    expect(puts.single, {'comments': 'Renamed'},
+        reason: 'only the comments change — no hours/stop on a running entry');
+    expect(runningNames(svc), ['Renamed', 'B']);
+  });
+  group('new issue', () {
+    Future<RedmineService> loggedIn(List<Map<String, dynamic>> issuePosts) async {
+      final svc = await RedmineService.create(
+          httpClient: statefulBackend([], issuePosts: issuePosts));
+      addTearDown(svc.dispose);
+      final ok = svc.loginState.firstWhere((e) => e.loggedIn);
+      svc.setBaseUrl('https://x');
+      svc.login('', 'key');
+      await ok.timeout(const Duration(seconds: 5));
+      await until(() => svc.openProjects.isNotEmpty); // account load done
+      return svc;
+    }
+
+    test('lists open projects and only open versions', () async {
+      final svc = await loggedIn([]);
+      expect(svc.openProjects.map((p) => p.name), ['SUMA']);
+      final v = await svc.openVersions(75);
+      expect(v.map((x) => x.name), ['v2.4', 'Backlog']);
+      expect(v.first.dueDate, '2026-12-12');
+    });
+
+    test('creates the issue with its version and returns it', () async {
+      final posts = <Map<String, dynamic>>[];
+      final svc = await loggedIn(posts);
+      final issue =
+          await svc.createIssue(projectId: 75, subject: 'New bug', versionId: 5);
+      expect(posts.single,
+          {'project_id': 75, 'subject': 'New bug', 'fixed_version_id': 5});
+      expect(issue.id, 777);
+      expect(issue.projectName, 'SUMA');
+    });
+
+    test('no version → no fixed_version_id sent', () async {
+      final posts = <Map<String, dynamic>>[];
+      final svc = await loggedIn(posts);
+      await svc.createIssue(projectId: 75, subject: 'x');
+      expect(posts.single.containsKey('fixed_version_id'), isFalse);
+    });
+
+    test('a Redmine refusal surfaces its readable message', () async {
+      final svc = await loggedIn([]);
+      expect(
+          () => svc.createIssue(projectId: 75, subject: ''),
+          throwsA(isA<RedmineException>().having(
+              (e) => e.message, 'message', 'Subject cannot be blank')));
+    });
   });
 }

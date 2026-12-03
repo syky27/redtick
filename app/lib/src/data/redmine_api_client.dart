@@ -261,6 +261,36 @@ class RedmineApiClient {
         maxItems: maxItems);
   }
 
+  /// `GET /projects/{id}/versions.json` → the project's versions, including
+  /// ones shared from other projects (not paginated by Redmine).
+  Future<List<Map<String, dynamic>>> versions(int projectId) async {
+    final root = await _getJson('/projects/$projectId/versions.json');
+    return ((root['versions'] as List?) ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .toList();
+  }
+
+  // --- writes (issues) ---
+
+  /// `POST /issues.json` → the new issue id. Tracker and status are left to
+  /// the project's defaults; [versionId] sets the target version.
+  Future<int> createIssue({
+    required int projectId,
+    required String subject,
+    int? versionId,
+  }) async {
+    final root = await _send('POST', '/issues.json', {
+      'issue': {
+        'project_id': projectId,
+        'subject': subject,
+        'fixed_version_id': ?versionId,
+      }
+    });
+    final id = ((root?['issue'] as Map?)?['id'] as num?)?.toInt();
+    if (id == null) throw RedmineException('Redmine returned no issue id.');
+    return id;
+  }
+
   // --- writes (time entries) ---
 
   /// `POST /time_entries.json`. Returns the new Redmine time-entry id.
