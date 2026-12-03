@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
@@ -520,6 +521,86 @@ class RedmineService {
     }
   }
 
+  // --- new issue (design: "New Redmine issue — create & start tracking") ---
+
+  /// Projects a new issue can go in: the open ones, by name.
+  List<ProjectOption> get openProjects => _projects.values
+      .where((p) => p.open)
+      .map((p) => ProjectOption(p.id, p.name))
+      .toList()
+    ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+
+  /// The form's default project: the running timer's, else the latest entry's.
+  int? get lastUsedProjectId {
+    final id = _primaryRunning?.projectId ??
+        (_recent.isNotEmpty ? _recent.first.pid : 0);
+    return _projects[id]?.open == true ? id : null;
+  }
+
+  /// Open versions of [projectId] (shared ones included); empty on failure —
+  /// the version is optional, so a failed load must not block creating.
+  Future<List<VersionOption>> openVersions(int projectId) async {
+    final api = _api;
+    if (api == null) return const [];
+    try {
+      final raw = await api.versions(projectId);
+      return [
+        for (final v in raw)
+          if (v['status'] == 'open')
+            VersionOption((v['id'] as num).toInt(), (v['name'] as String?) ?? '',
+                dueDate: (v['due_date'] as String?) ?? ''),
+      ];
+    } on RedmineException {
+      return const [];
+    }
+  }
+
+  /// Create an issue in Redmine and return it ready to start a timer on.
+  /// Throws a [RedmineException] with a readable message when Redmine refuses
+  /// (the form shows it and stays open).
+  Future<IssueResult> createIssue({
+    required int projectId,
+    required String subject,
+    int? versionId,
+  }) async {
+    final api = _api;
+    if (api == null) throw RedmineException('Not signed in.');
+    final int id;
+    try {
+      id = await api.createIssue(
+          projectId: projectId, subject: subject, versionId: versionId);
+    } on RedmineException catch (e) {
+      // 403 here means no "Add issues" permission in that project.
+      final msg = e.message.contains('403')
+          ? "You can't add issues to this project in Redmine."
+          : _rejectionMessage(e.message);
+      throw RedmineException(msg, e.kind);
+    }
+    _issues[id] = _Issue(id, subject);
+    return IssueResult(
+      id: id,
+      subject: subject,
+      projectId: projectId,
+      projectName: _projects[projectId]?.name ?? '',
+      statusName: '',
+      closed: false,
+    );
+  }
+
+  /// `Redmine rejected the entry: {"errors":["Subject cannot be blank"]}` →
+  /// `Subject cannot be blank`; other messages pass through.
+  static String _rejectionMessage(String msg) {
+    final i = msg.indexOf('{');
+    if (i < 0) return msg;
+    try {
+      final errors = (jsonDecode(msg.substring(i)) as Map)['errors'];
+      if (errors is List && errors.isNotEmpty) return errors.join('\n');
+    } on FormatException {
+      // not JSON → keep the original text
+    }
+    return msg;
+  }
+
   static String _scopeFilter(IssueScope s) => switch (s) {
         IssueScope.mine =>
           'assigned_to_id=me&status_id=open&sort=updated_on:desc',
@@ -648,7 +729,9 @@ class RedmineService {
         ..addEntries(projects.map((p) {
           final id = (p['id'] as num).toInt();
           return MapEntry(
-              id, _Project(id, (p['name'] as String?) ?? '', _colorFor(id)));
+              id,
+              _Project(id, (p['name'] as String?) ?? '', _colorFor(id),
+                  open: (p['status'] as num?)?.toInt() != 5));
         }));
       _issues
         ..clear()
@@ -1334,6 +1417,46 @@ class RedmineService {
           'togglStart': _isoZ(newStart),
           'cfStart': _outCfStart,
         });
+        _emit(_onlineState, 1);
+        return true; // optimistically saved (queued)
+      }
+      _reportError(e);
+      return false;
+    }
+  }
+
+  /// Rename a running timer in place (design: "Running timer — edit
+  /// description"). The timer keeps running; only the entry's comments change.
+  /// Returns false only on a non-network server rejection.
+  Future<bool> updateRunningDescription(String guid, String description) async {
+    _RunningEntry? r;
+    for (final e in _running) {
+      if (e.guid == guid) {
+        r = e;
+        break;
+      }
+    }
+    if (r == null) return false;
+    if (r.description == description) return true;
+    r.description = description;
+    _emitRunning(); // the bar shows the new text instantly
+
+    final api = _api;
+    // Simple mode: no server row while running — the create-on-stop write uses
+    // r.description. Nothing to PUT now.
+    if (api == null || !_sendCustomFields) return true;
+    // If the start POST is still in flight, wait for its id before updating.
+    int? id = r.redmineId;
+    if (id == null && r.createFuture != null) id = await r.createFuture;
+    // Start POST failed/deferred → no server row yet; stop will create it.
+    if (id == null) return true;
+    final entryId = id;
+    try {
+      await api.updateTimeEntry(id: entryId, comments: description);
+      return true;
+    } on RedmineException catch (e) {
+      if (e.kind == RedmineErrorKind.network) {
+        await _enqueue({'kind': 'update', 'id': entryId, 'comments': description});
         _emit(_onlineState, 1);
         return true; // optimistically saved (queued)
       }
@@ -2143,10 +2266,13 @@ class RedmineService {
 // --- internal value types ---
 
 class _Project {
-  _Project(this.id, this.name, this.color);
+  _Project(this.id, this.name, this.color, {this.open = true});
   final int id;
   final String name;
   final String color;
+
+  /// Redmine status 1 (active); closed projects take no new issues.
+  final bool open;
 }
 
 class _Issue {
@@ -2194,7 +2320,10 @@ class _RunningEntry {
   final int issueId;
   final int projectId;
   final int activityId;
-  final String description;
+
+  /// Mutable so the user can rename a running timer — see
+  /// [RedmineService.updateRunningDescription].
+  String description;
 
   /// Mutable so the user can backdate a running timer (started tracking late) —
   /// see [RedmineService.adjustRunningStart].
@@ -2214,6 +2343,23 @@ class _RunningEntry {
   /// match). A confirmed entry younger than `_dropGrace` is never dropped on a
   /// miss — the server may not have indexed it into the recent window yet.
   DateTime? confirmedAt;
+}
+
+/// A project a new issue can be created in (new-issue form).
+class ProjectOption {
+  const ProjectOption(this.id, this.name);
+  final int id;
+  final String name;
+}
+
+/// An open version of a project (new-issue form's optional Version).
+class VersionOption {
+  const VersionOption(this.id, this.name, {this.dueDate = ''});
+  final int id;
+  final String name;
+
+  /// `YYYY-MM-DD`, or empty when the version has none.
+  final String dueDate;
 }
 
 /// A Redmine TimeEntryActivity (id + name) for the editor / settings pickers.
